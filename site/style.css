@@ -112,7 +112,27 @@ pre.io{white-space:pre}
 .btn.sub{background:var(--ok);border-color:var(--ok);color:var(--on);font-weight:600}
 .btn:disabled{opacity:.55;cursor:wait}
 #editor{min-height:0;position:relative}
-#editor textarea{position:absolute;inset:0;width:100%;height:100%;resize:none;border:0;padding:12px;font:14px/1.5 var(--mono);background:var(--code-bg);color:var(--ink);tab-size:4;white-space:pre;outline:none}
+.ed{position:absolute;inset:0;display:grid;grid-template-columns:auto minmax(0,1fr);font:14px/21px var(--mono);background:var(--code-bg)}
+.gut{overflow:hidden;padding:10px 0;background:var(--panel);border-right:1px solid var(--line);color:var(--mute);text-align:right;user-select:none;min-width:48px}
+.gut>div{height:21px;padding:0 10px 0 8px;font-size:12.5px}
+.gut .cur{color:var(--ink)}
+.gut .bad{color:var(--bad);font-weight:700}
+.area{position:relative;overflow:hidden}
+.hlpre,.area textarea{position:absolute;inset:0;margin:0;padding:10px 14px;font:inherit;tab-size:4;white-space:pre;border:0;overflow:auto}
+.hlpre{overflow:hidden;color:var(--ink);pointer-events:none}
+.hlpre .ln{min-height:21px;margin:0 -14px;padding:0 14px;width:max-content;min-width:calc(100% + 28px)}
+.hlpre .ln.cur{background:color-mix(in srgb,var(--accent) 8%,transparent)}
+.hlpre .ln.bad{background:color-mix(in srgb,var(--bad) 18%,transparent);box-shadow:inset 3px 0 var(--bad)}
+.hlpre .ln.pad{min-height:40vh}
+.area textarea{width:100%;height:100%;resize:none;background:transparent;color:transparent;caret-color:var(--ink);outline:none;padding-bottom:40vh}
+.area textarea::selection{background:color-mix(in srgb,var(--accent) 35%,transparent);color:transparent}
+a.jump{color:var(--bad);text-decoration:underline;font-weight:700}
+.dl{display:block;padding:0 4px;border-radius:3px}
+.dl.same{color:var(--ok)}
+.dl.want{background:color-mix(in srgb,var(--ok) 16%,transparent)}
+.dl.wrong{background:color-mix(in srgb,var(--bad) 20%,transparent);color:var(--bad)}
+.dl.miss{color:var(--mute);font-style:italic}
+.diffnote{padding:6px 10px;font:12.5px var(--mono);color:var(--warn);border-top:1px solid var(--line)}
 .actions{display:flex;gap:8px;padding:8px 10px;background:var(--panel);border-top:1px solid var(--line);flex-wrap:wrap;align-items:center}
 .actions .kbd{font-size:12px;color:var(--mute);margin-left:auto}
 .panel{display:flex;flex-direction:column;min-height:0;background:var(--panel);border-top:1px solid var(--line)}

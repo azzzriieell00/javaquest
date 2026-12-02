@@ -7,9 +7,10 @@ import java.util.*;
 
 /**
  * JavaQuest runner. Compiles one user source file and runs it once per test input.
- * Args: srcDir outDir className testCount timeoutMs
- *   srcDir/className.java   the user's code
- *   srcDir/in_<i>.txt       stdin for test i
+ * Args: strPrefix outDir className testCount timeoutMs
+ *   strPrefix_src.txt       the user's code (flat file: CheerpJ's /str has no subfolders)
+ *   strPrefix_in<i>.txt     stdin for test i
+ *   outDir/src/<cls>.java   copy of the source that javac compiles
  *   outDir/result.json      written by this tool (compile output + per-test results)
  * Never calls System.exit, so the browser JVM stays alive between runs.
  */
@@ -34,11 +35,13 @@ public class Tool {
     }
 
     public static void main(String[] args) throws Exception {
-        String srcDir = args[0], outDir = args[1], cls = args[2];
+        String prefix = args[0], outDir = args[1], cls = args[2];
         int n = Integer.parseInt(args[3]);
         long timeout = Long.parseLong(args[4]);
         File classes = new File(outDir, "classes");
+        File srcDir = new File(outDir, "src");
         classes.mkdirs();
+        srcDir.mkdirs();
 
         PrintStream realOut = System.out, realErr = System.err;
         InputStream realIn = System.in;
@@ -46,11 +49,13 @@ public class Tool {
         try {
             // ---------- compile ----------
             ByteArrayOutputStream diag = new ByteArrayOutputStream();
-            String src = srcDir + "/" + cls + ".java";
+            File srcFile = new File(srcDir, cls + ".java");
+            Files.write(srcFile.toPath(), readAll(prefix + "_src.txt"));
+            String src = srcFile.getPath();
             String[] jargs = {"-d", classes.getPath(), "-encoding", "UTF-8", "-nowarn", "-Xmaxerrs", "20", src};
             int rc = compile(jargs, diag);
             String diagText = new String(diag.toByteArray(), StandardCharsets.UTF_8)
-                    .replace(srcDir + "/", "");
+                    .replace(srcDir.getPath() + File.separator, "").replace(srcDir.getPath() + "/", "");
             json.append("\"compiled\":").append(rc == 0)
                 .append(",\"compileOutput\":").append(q(diagText))
                 .append(",\"tests\":[");
@@ -60,7 +65,7 @@ public class Tool {
                 URL url = classes.toURI().toURL();
                 for (int i = 0; i < n; i++) {
                     if (i > 0) json.append(',');
-                    json.append(runOne(url, cls, new File(srcDir, "in_" + i + ".txt"), timeout, realOut, realErr, realIn));
+                    json.append(runOne(url, cls, prefix + "_in" + i + ".txt", timeout, realOut, realErr, realIn));
                 }
             }
             json.append("]");
@@ -71,7 +76,8 @@ public class Tool {
             System.setOut(realOut); System.setErr(realErr); System.setIn(realIn);
         }
         json.append("}");
-        deleteTree(classes);   // keep the browser's persistent storage small
+        deleteTree(classes);
+        deleteTree(srcDir);   // keep the browser's persistent storage small
         Files.write(Paths.get(outDir, "result.json"), json.toString().getBytes(StandardCharsets.UTF_8));
     }
 
@@ -93,12 +99,19 @@ public class Tool {
     }
 
     @SuppressWarnings("deprecation")
-    static String runOne(URL url, String cls, File input, long timeout,
+    /** Open by exact path (no directory listing), so it works on CheerpJ's /str mount. */
+    static byte[] readAll(String path) throws IOException {
+        try (InputStream in = new FileInputStream(path)) { return in.readAllBytes(); }
+    }
+
+    static String runOne(URL url, String cls, String inputPath, long timeout,
                          PrintStream realOut, PrintStream realErr, InputStream realIn) throws Exception {
         LimitedOut out = new LimitedOut(), err = new LimitedOut();
         PrintStream ps = new PrintStream(out, true, "UTF-8");
         PrintStream pe = new PrintStream(err, true, "UTF-8");
-        InputStream in = input.exists() ? new FileInputStream(input) : new ByteArrayInputStream(new byte[0]);
+        InputStream in;
+        try { in = new ByteArrayInputStream(readAll(inputPath)); }
+        catch (IOException e) { in = new ByteArrayInputStream(new byte[0]); }
         // Fresh class loader per test: static fields start clean every run.
         URLClassLoader loader = new URLClassLoader(new URL[]{url}, ClassLoader.getPlatformClassLoader());
         final Throwable[] failure = new Throwable[1];

@@ -76,10 +76,11 @@ RT.load = () => RT.p || (RT.p = (async () => {
 RT.run = (code, cls, inputs) => {
   const job = RT.q.then(async () => {
     await RT.load();
+    // /str only supports flat paths: fixed names, overwritten every run
     const id = 'r' + Date.now().toString(36) + (++RT.n);
-    cheerpOSAddStringFile(`/str/${id}/${cls}.java`, code);
-    inputs.forEach((inp, i) => cheerpOSAddStringFile(`/str/${id}/in_${i}.txt`, inp));
-    await cheerpjRunMain('Tool', TOOL_DIR, `/str/${id}`, `/files/${id}`, cls, String(inputs.length), String(RUN_TIMEOUT_MS));
+    cheerpOSAddStringFile('/str/jq_src.txt', code);
+    inputs.forEach((inp, i) => cheerpOSAddStringFile(`/str/jq_in${i}.txt`, inp));
+    await cheerpjRunMain('Tool', TOOL_DIR, '/str/jq', `/files/${id}`, cls, String(inputs.length), String(RUN_TIMEOUT_MS));
     const blob = await cjFileBlob(`/files/${id}/result.json`);
     return JSON.parse(await blob.text());
   });
@@ -88,52 +89,120 @@ RT.run = (code, cls, inputs) => {
 };
 const mainClass = code => (code.match(/public\s+(?:final\s+)?class\s+([A-Za-z_]\w*)/) || [, 'Main'])[1];
 
-/* ---------------- editor: Monaco, with a textarea fallback ---------------- */
-let monacoP = null;
-const MONACO = 'https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/';
-const coarse = matchMedia('(pointer: coarse)').matches && innerWidth < 900;
-function loadMonaco() {
-  if (coarse) return Promise.reject(new Error('touch device'));
-  return monacoP || (monacoP = new Promise((res, rej) => {
-    const timer = setTimeout(() => rej(new Error('Monaco timeout')), 15000);
-    window.MonacoEnvironment = { getWorkerUrl: () => URL.createObjectURL(new Blob(
-      [`self.MonacoEnvironment={baseUrl:'${MONACO}'};importScripts('${MONACO}vs/base/worker/workerMain.js');`], { type: 'text/javascript' })) };
-    loadScript(MONACO + 'vs/loader.js').then(() => {
-      window.require.config({ paths: { vs: MONACO + 'vs' } });
-      window.require(['vs/editor/editor.main'], () => { clearTimeout(timer); res(window.monaco); }, err => { clearTimeout(timer); rej(err); });
-    }).catch(e => { clearTimeout(timer); rej(e); });
-  }));
-}
-const darkMode = () => { const t = document.documentElement.dataset.theme; return t ? t === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches; };
+/* ---------------- editor: lightweight Java editor (line numbers, colours, error marks) ---------------- */
+// A transparent <textarea> for typing sits over a highlighted <pre>; a gutter shows line numbers.
 let ED = null;
-async function makeEditor(host, value, onChange, onRun, onSubmit) {
-  if (ED) { ED.dispose(); ED = null; }
-  const ta = document.createElement('textarea');
-  ta.spellcheck = false; ta.value = value; ta.setAttribute('aria-label', 'Java code editor');
+const PAIRS = { '(': ')', '[': ']', '{': '}', '"': '"', "'": "'" };
+function makeEditor(host, value, onChange) {
+  if (ED) ED.dispose();
+  host.innerHTML = `<div class="ed"><div class="gut" aria-hidden="true"></div><div class="area"><pre class="hlpre" aria-hidden="true"></pre><textarea spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Java code editor"></textarea></div></div>`;
+  const ta = host.querySelector('textarea'), pre = host.querySelector('.hlpre'), gut = host.querySelector('.gut');
+  let errors = new Map(), raf = 0;
+  ta.value = value;
+
+  const curLine = () => ta.value.slice(0, ta.selectionStart).split('\n').length;
+  function render() {
+    raf = 0;
+    const lines = ta.value.split('\n'), cur = curLine();
+    pre.innerHTML = lines.map((l, i) => {
+      const n = i + 1, e = errors.get(n);
+      return `<div class="ln${e ? ' bad' : ''}${n === cur ? ' cur' : ''}">${hl(l) || ' '}</div>`;
+    }).join('') + '<div class="ln pad"> </div>';
+    gut.innerHTML = lines.map((_, i) => {
+      const n = i + 1, e = errors.get(n);
+      return `<div class="${e ? 'bad' : ''}${n === cur ? ' cur' : ''}"${e ? ` title="${esc(e)}"` : ''}>${e ? '●' : ''}${n}</div>`;
+    }).join('') + '<div> </div>';
+    sync();
+  }
+  const schedule = () => { if (!raf) raf = requestAnimationFrame(render); };
+  function sync() { pre.scrollTop = ta.scrollTop; pre.scrollLeft = ta.scrollLeft; gut.scrollTop = ta.scrollTop; }
+
+  // insertText keeps the browser's undo stack (Ctrl+Z) working
+  function insert(text, selStart, selEnd) {
+    if (selStart != null) ta.setSelectionRange(selStart, selEnd);
+    if (!document.execCommand || !document.execCommand('insertText', false, text)) {
+      ta.setRangeText(text, ta.selectionStart, ta.selectionEnd, 'end');
+      ta.dispatchEvent(new Event('input'));
+    }
+  }
+  function lineBounds(pos) {
+    const v = ta.value, s = v.lastIndexOf('\n', pos - 1) + 1;
+    let e = v.indexOf('\n', pos); if (e < 0) e = v.length;
+    return [s, e];
+  }
+  function mapLines(fn) {          // apply fn to every selected line (indent, outdent, comment)
+    const v = ta.value, a = ta.selectionStart, b = ta.selectionEnd;
+    const s = lineBounds(a)[0], e = lineBounds(b > a && v[b - 1] === '\n' ? b - 1 : b)[1];
+    const block = v.slice(s, e).split('\n');
+    const out = fn(block).join('\n');
+    insert(out, s, e);
+    ta.setSelectionRange(s, s + out.length);
+  }
+
   ta.addEventListener('keydown', e => {
-    if (e.key === 'Tab') { e.preventDefault(); const s = ta.selectionStart; ta.setRangeText('    ', s, ta.selectionEnd, 'end'); onChange(ta.value); }
+    const v = ta.value, a = ta.selectionStart, b = ta.selectionEnd;
+    const [ls] = lineBounds(a), line = v.slice(ls, a), indent = line.match(/^\s*/)[0];
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      if (e.shiftKey) mapLines(ls2 => ls2.map(l => l.replace(/^ {1,4}/, '')));
+      else if (a !== b && v.slice(a, b).includes('\n')) mapLines(ls2 => ls2.map(l => '    ' + l));
+      else insert('    ');
+    } else if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      const before = v[a - 1], after = v[b];
+      if (before === '{' && after === '}') { insert('\n' + indent + '    \n' + indent); ta.setSelectionRange(a + indent.length + 5, a + indent.length + 5); }
+      else insert('\n' + indent + (before === '{' ? '    ' : ''));
+    } else if (e.key === '}' && /^\s+$/.test(line) && a === b) {
+      e.preventDefault();
+      insert(line.slice(Math.min(4, line.length)) + '}', ls, a);
+    } else if ((e.ctrlKey || e.metaKey) && e.key === '/') {
+      e.preventDefault();
+      mapLines(ls2 => ls2.every(l => /^\s*\/\//.test(l) || !l.trim())
+        ? ls2.map(l => l.replace(/^(\s*)\/\/ ?/, '$1'))
+        : ls2.map(l => l.replace(/^(\s*)/, '$1// ')));
+    } else if (PAIRS[e.key] && !e.ctrlKey && !e.metaKey) {
+      const quote = e.key === '"' || e.key === "'";
+      if (quote && v[a] === e.key && a === b) { e.preventDefault(); ta.setSelectionRange(a + 1, a + 1); return; }
+      if (quote && /\w/.test(v[a - 1] || '')) return;            // don't auto-close it's / don't
+      e.preventDefault();
+      const sel = v.slice(a, b);
+      insert(e.key + sel + PAIRS[e.key]);
+      ta.setSelectionRange(a + 1, a + 1 + sel.length);
+    } else if ((e.key === ')' || e.key === ']' || e.key === '}') && v[a] === e.key && a === b) {
+      e.preventDefault(); ta.setSelectionRange(a + 1, a + 1);     // type over the auto-inserted closer
+    } else if (e.key === 'Backspace' && a === b && PAIRS[v[a - 1]] === v[a] && v[a]) {
+      e.preventDefault(); insert('', a - 1, a + 1);                // delete an empty pair
+    }
   });
-  ta.addEventListener('input', () => onChange(ta.value));
-  host.appendChild(ta);
-  let ed = { get: () => ta.value, set: v => { ta.value = v; }, dispose: () => {} };
+  ta.addEventListener('input', () => { if (errors.size) errors = new Map(); onChange(ta.value); schedule(); });
+  ta.addEventListener('scroll', sync);
+  ['click', 'keyup', 'focus'].forEach(ev => ta.addEventListener(ev, schedule));
+  render();
+
+  const ed = {
+    get: () => ta.value,
+    set: v => { ta.focus(); ta.select(); insert(v); ta.setSelectionRange(0, 0); ta.scrollTop = 0; errors = new Map(); render(); },
+    setErrors: list => { errors = new Map(list.map(x => [x.line, x.msg])); render(); },
+    goto: n => {
+      const lines = ta.value.split('\n'); n = Math.max(1, Math.min(n, lines.length));
+      const pos = lines.slice(0, n - 1).reduce((s, l) => s + l.length + 1, 0);
+      ta.focus(); ta.setSelectionRange(pos, pos + lines[n - 1].length);
+      ta.scrollTop = Math.max(0, (n - 4) * parseFloat(getComputedStyle(ta).lineHeight));
+      render();
+    },
+    dispose: () => { cancelAnimationFrame(raf); host.innerHTML = ''; },
+  };
   ED = ed;
-  try {
-    const monaco = await loadMonaco();
-    if (ED !== ed || !host.isConnected) return;
-    const cur = ta.value;
-    ta.remove();
-    const m = monaco.editor.create(host, {
-      value: cur, language: 'java', theme: darkMode() ? 'vs-dark' : 'vs', automaticLayout: true,
-      minimap: { enabled: false }, fontFamily: "'JetBrains Mono', monospace", fontSize: 14, tabSize: 4,
-      scrollBeyondLastLine: false, padding: { top: 10 }, renderLineHighlight: 'line', fixedOverflowWidgets: true,
-    });
-    m.onDidChangeModelContent(() => onChange(m.getValue()));
-    m.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, onRun);
-    m.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.Enter, onSubmit);
-    ed = { get: () => m.getValue(), set: v => m.setValue(v), dispose: () => m.dispose(), monaco: m };
-    ED = ed;
-  } catch (e) { /* keep the textarea */ }
+  return ed;
 }
+// "Main.java:5: error: ';' expected" and "at Main.main(Main.java:5)" -> [{line, msg}]
+function parseErrors(text, fname) {
+  const out = [], re = new RegExp(String.raw`(?:^|\()(?:\S*[\\/])?` + fname.replace('.', '\\.') + String.raw`:(\d+)(?:\)|: (?:error|warning): (.*))`, 'gm');
+  let m;
+  while ((m = re.exec(text))) if (!out.some(o => o.line === +m[1])) out.push({ line: +m[1], msg: m[2] || 'Exception thrown here' });
+  return out;
+}
+const linkify = (htmlText, fname) => htmlText.replace(new RegExp(fname.replace('.', '\\.') + ':(\\d+)', 'g'), (s, n) => `<a href="#" class="jump" data-line="${n}">${s}</a>`);
 
 /* ---------------- sidebar ---------------- */
 const F = { d: 'all', t: 'all', q: '' };
@@ -302,7 +371,7 @@ function renderTests(it, r) {
     const why = t.status !== 'ok' ? (t.status === 'exception' ? t.error.split('\n')[0] : t.error) : ok ? '' : 'Wrong output';
     const visible = i < SAMPLES;
     return `<div class="tcase"><div><b>${visible ? 'Sample' : 'Hidden test'} ${i + 1}</b><span class="${ok ? 'ok' : 'err'}" style="color:var(--${ok ? 'ok' : 'bad'})">${ok ? 'Passed' : 'Failed'} · ${t.ms} ms</span></div>
-      ${!ok && visible ? `<div class="cmp"><div><b>Input</b><pre>${esc(it.tests[i].in)}</pre></div><div><b>Expected</b><pre>${esc(exp)}</pre></div><div><b>Your output</b><pre>${esc(t.stdout)}</pre></div></div>` : ''}
+      ${!ok && visible ? (d => `<div class="cmp"><div><b>Input</b><pre>${esc(it.tests[i].in)}</pre></div><div><b>Expected</b><pre>${d.exp}</pre></div><div><b>Your output</b><pre>${d.got}</pre></div></div>${d.note && t.status === 'ok' ? `<div class="diffnote">${esc(d.note)}</div>` : ''}`)(diffHTML(exp, t.stdout)) : ''}
       ${!ok ? `<div style="padding:6px 10px" class="out err">${esc(why)}</div>` : ''}</div>`;
   }).join('');
   const all = pass === r.tests.length;
@@ -323,9 +392,10 @@ function bindIDE(key, starter, it) {
     const out = $('#outText');
     out.innerHTML = `<span class="dim">${RT.p ? 'Compiling and running…' : 'Loading the Java runtime (first time only, may take a minute)…'}</span>`;
     try {
-      const code = ED.get();
+      const code = ED.get(), fname = mainClass(code) + '.java';
       const r = await RT.run(code, mainClass(code), [stdin.value]);
-      out.innerHTML = renderRun(r);
+      out.innerHTML = linkify(renderRun(r), fname);
+      markErrors(r, fname);
     } catch (e) { out.innerHTML = rtFailMsg(e); }
     setBusy(false);
   };
@@ -334,9 +404,10 @@ function bindIDE(key, starter, it) {
     const box = $('#pTests');
     box.innerHTML = `<p class="out dim">${RT.p ? `Running ${it.tests.length} tests…` : 'Loading the Java runtime (first time only)…'}</p>`;
     try {
-      const code = ED.get();
+      const code = ED.get(), fname = mainClass(code) + '.java';
       const r = await RT.run(code, mainClass(code), it.tests.map(t => t.in));
-      box.innerHTML = renderTests(it, r);
+      box.innerHTML = linkify(renderTests(it, r), fname);
+      markErrors(r, fname);
       const solved = r.compiled && r.tests.every((t, i) => t.status === 'ok' && norm(t.stdout) === norm(it.tests[i].out));
       P.attempts[it.id] = (P.attempts[it.id] || 0) + 1;
       if (solved) P.solved[it.id] = true;
@@ -345,7 +416,7 @@ function bindIDE(key, starter, it) {
     } catch (e) { box.innerHTML = `<pre class="out">${rtFailMsg(e)}</pre>`; }
     setBusy(false);
   };
-  makeEditor(host, P.drafts[key] ?? starter, onChange, doRun, doSubmit);
+  makeEditor(host, P.drafts[key] ?? starter, onChange);
   $('#runBtn').onclick = doRun;
   if ($('#subBtn')) $('#subBtn').onclick = doSubmit;
   $('#resetBtn').onclick = () => { if ($('#resetBtn').dataset.armed) { ED.set(starter); delete P.drafts[key]; save(); $('#resetBtn').textContent = 'Reset'; delete $('#resetBtn').dataset.armed; } else { $('#resetBtn').textContent = 'Click again to reset'; $('#resetBtn').dataset.armed = 1; setTimeout(() => { const b = $('#resetBtn'); if (b) { b.textContent = 'Reset'; delete b.dataset.armed; } }, 3000); } };
@@ -353,6 +424,27 @@ function bindIDE(key, starter, it) {
   document.querySelector('.ptabs').addEventListener('click', e => { const b = e.target.closest('button'); if (b) showPanel(b.dataset.p); });
   KEYS.run = doRun; KEYS.submit = doSubmit;
   RT.load().catch(() => {});   // warm up the JVM in the background
+}
+function markErrors(r, fname) {
+  if (!ED) return;
+  const text = !r.compiled ? r.compileOutput : (r.tests.find(t => t.status === 'exception') || {}).error || '';
+  ED.setErrors(parseErrors(text, fname));
+}
+// Line-by-line comparison: green = matches, red = wrong, grey = missing
+function diffHTML(exp, got) {
+  const E = norm(exp).split('\n'), G = norm(got).split('\n');
+  const n = Math.max(E.length, G.length);
+  let first = -1;
+  const e = [], g = [];
+  for (let i = 0; i < n; i++) {
+    const ok = E[i] === G[i];
+    if (!ok && first < 0) first = i;
+    e.push(i < E.length ? `<span class="dl ${ok ? 'same' : 'want'}">${esc(E[i]) || ' '}</span>` : '');
+    g.push(i < G.length ? `<span class="dl ${ok ? 'same' : 'wrong'}">${esc(G[i]) || ' '}</span>` : `<span class="dl miss">(missing line)</span>`);
+  }
+  const show = s => s === undefined ? '(nothing)' : JSON.stringify(s);
+  const note = first < 0 ? '' : `Line ${first + 1}: expected ${show(E[first])} but got ${show(G[first])}`;
+  return { exp: e.join(''), got: g.join(''), note };
 }
 function refreshSolution(it) {
   const box = $('#solBox'); if (!box) return;
@@ -410,6 +502,10 @@ document.addEventListener('keydown', e => {
   if (!(e.ctrlKey || e.metaKey) || e.key !== 'Enter') return;
   const f = e.shiftKey ? KEYS.submit : KEYS.run;
   if (f) { e.preventDefault(); f(); }
+});
+document.addEventListener('click', e => {
+  const j = e.target.closest('a.jump'); if (!j) return;
+  e.preventDefault(); if (ED) ED.goto(+j.dataset.line);
 });
 window.addEventListener('hashchange', () => { route(); renderNav(); });
 bindFilters(); renderNav(); route();
